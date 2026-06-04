@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/discord-proxy"
 homepage = "https://github.com/Latias94/discord-proxy"
 readme = "README.md"
+exclude = [".github/**", "dist-workspace.toml", "repo-ref/**"]
 
 [dependencies]
 anyhow = "1"
@@ -20,3 +21,8 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 url = "2"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

@@ -301,15 +301,15 @@ fn candidate_roots(channel: DiscordChannel, override_dir: Option<&Path>) -> Vec<
 
     for protocol_name in protocol_key_names(channel) {
         let key = format!(r"HKCU\SOFTWARE\Classes\{protocol_name}\shell\open\command");
-        if let Some(command) = read_registry_default_value(&key) {
-            if let Some(path) = extract_command_exe_path(&command) {
-                push_candidate(
-                    &mut candidates,
-                    &mut seen,
-                    format!("registry protocol {key}"),
-                    PathBuf::from(path),
-                );
-            }
+        if let Some(command) = read_registry_default_value(&key)
+            && let Some(path) = extract_command_exe_path(&command)
+        {
+            push_candidate(
+                &mut candidates,
+                &mut seen,
+                format!("registry protocol {key}"),
+                PathBuf::from(path),
+            );
         }
     }
 
