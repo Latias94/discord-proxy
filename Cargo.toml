@@ -1,0 +1,22 @@
+[package]
+name = "discord-proxy"
+version = "0.1.0"
+edition = "2024"
+authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
+description = "Windows-first Discord process-local proxy launcher"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Latias94/discord-proxy"
+homepage = "https://github.com/Latias94/discord-proxy"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+url = "2"
