@@ -7,7 +7,7 @@ mod windows;
 #[cfg(windows)]
 pub use windows::{
     DiscordInstall, InstallCandidateReport, LaunchPlan, discover_install, inspect_candidates,
-    is_process_running,
+    is_process_running, terminate_process,
 };
 
 #[cfg(not(windows))]
@@ -56,7 +56,7 @@ mod unsupported {
     }
 
     impl LaunchPlan {
-        pub fn new(_install: DiscordInstall, _proxy_url: String) -> Self {
+        pub fn new(_install: DiscordInstall, _proxy_url: String, _direct: bool) -> Self {
             Self
         }
 
@@ -86,12 +86,16 @@ mod unsupported {
     pub fn is_process_running(_exe_name: &str) -> bool {
         false
     }
+
+    pub fn terminate_process(_exe_name: &str) -> Result<()> {
+        bail!("this MVP currently supports Windows process termination only")
+    }
 }
 
 #[cfg(not(windows))]
 pub use unsupported::{
     DiscordInstall, InstallCandidateReport, LaunchPlan, discover_install, inspect_candidates,
-    is_process_running,
+    is_process_running, terminate_process,
 };
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

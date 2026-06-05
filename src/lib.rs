@@ -2,12 +2,15 @@ pub mod bridge;
 pub mod cli;
 pub mod config;
 pub mod discord;
+pub mod hook;
 pub mod proxy;
 
 use anyhow::{Context, Result, bail};
 use bridge::ProxyBridge;
 use cli::{BridgeArgs, Cli, Commands, DoctorArgs, LaunchArgs};
-use discord::{DiscordChannel, discover_install, inspect_candidates, is_process_running};
+use discord::{
+    DiscordChannel, discover_install, inspect_candidates, is_process_running, terminate_process,
+};
 use proxy::UpstreamProxy;
 
 pub async fn run(cli: Cli) -> Result<()> {
@@ -21,6 +24,7 @@ pub async fn run(cli: Cli) -> Result<()> {
 }
 
 async fn launch(args: LaunchArgs, file_config: config::FileConfig) -> Result<()> {
+    let use_hook = args.hook || !args.no_hook;
     let proxy_text = args
         .proxy
         .or(file_config.proxy)
@@ -50,8 +54,19 @@ async fn launch(args: LaunchArgs, file_config: config::FileConfig) -> Result<()>
     }
 
     if args.dry_run {
-        let plan = discord::LaunchPlan::new(install, proxy_for_discord);
+        let plan = discord::LaunchPlan::new(install, proxy_for_discord, args.direct);
         println!("{}", plan.describe());
+        if args.direct {
+            println!("launch: direct Discord.exe launch; Update.exe will be skipped");
+        }
+        if use_hook {
+            println!("hook: version.dll will be installed before launch");
+        } else {
+            println!("hook: disabled; only command-line proxy settings will be used");
+        }
+        if args.kill_existing {
+            println!("process: existing Discord processes will be terminated before launch");
+        }
         if should_bridge {
             match args.listen_port {
                 Some(port) => println!("bridge: required for this proxy; port {port} will be used"),
@@ -76,13 +91,28 @@ async fn launch(args: LaunchArgs, file_config: config::FileConfig) -> Result<()>
         .as_ref()
         .map(ProxyBridge::local_proxy_url)
         .unwrap_or(proxy_for_discord);
-    if is_process_running(install.exe_name()) {
+    if args.kill_existing {
+        terminate_process(install.exe_name())
+            .with_context(|| format!("failed to terminate {}", install.exe_name()))?;
+    } else if is_process_running(install.exe_name()) {
         tracing::warn!(
             "{} is already running; Discord may reuse the existing process and ignore new proxy arguments",
             install.exe_name()
         );
     }
-    let plan = discord::LaunchPlan::new(install, proxy_for_discord);
+
+    if use_hook {
+        let report = hook::install_hook(&install, &proxy_for_discord, args.hook_dll.as_deref())
+            .context("failed to install Discord hook")?;
+        tracing::info!(
+            "installed hook DLL {} -> {} and wrote {}",
+            report.source_dll.display(),
+            report.target_dll.display(),
+            report.proxy_ini.display()
+        );
+    }
+
+    let plan = discord::LaunchPlan::new(install, proxy_for_discord, args.direct);
     let mut child = plan.spawn().context("failed to start Discord")?;
     tracing::info!("Discord launcher process started");
 

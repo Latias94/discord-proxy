@@ -5,6 +5,8 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command as StdCommand,
+    thread,
+    time::{Duration, Instant},
 };
 use tokio::process::{Child, Command as TokioCommand};
 
@@ -84,15 +86,20 @@ impl InstallCandidateReport {
 pub struct LaunchPlan {
     install: DiscordInstall,
     proxy_url: String,
+    direct: bool,
 }
 
 impl LaunchPlan {
-    pub fn new(install: DiscordInstall, proxy_url: String) -> Self {
-        Self { install, proxy_url }
+    pub fn new(install: DiscordInstall, proxy_url: String, direct: bool) -> Self {
+        Self {
+            install,
+            proxy_url,
+            direct,
+        }
     }
 
     pub fn describe(&self) -> String {
-        let command = if let Some(update_exe) = self.install.update_exe() {
+        let command = if let Some(update_exe) = self.update_exe() {
             format!(
                 "{} --processStart {} --a=--proxy-server={}",
                 update_exe.display(),
@@ -117,7 +124,7 @@ impl LaunchPlan {
     }
 
     pub fn spawn(&self) -> Result<Child> {
-        let mut command = if let Some(update_exe) = self.install.update_exe() {
+        let mut command = if let Some(update_exe) = self.update_exe() {
             let mut command = TokioCommand::new(update_exe);
             command
                 .current_dir(&self.install.app_dir)
@@ -135,6 +142,10 @@ impl LaunchPlan {
 
         apply_proxy_environment(&mut command, &self.proxy_url);
         command.spawn().with_context(|| self.describe())
+    }
+
+    fn update_exe(&self) -> Option<&Path> {
+        (!self.direct).then(|| self.install.update_exe()).flatten()
     }
 }
 
@@ -173,6 +184,43 @@ pub fn is_process_running(exe_name: &str) -> bool {
     String::from_utf8_lossy(&output.stdout)
         .to_ascii_lowercase()
         .contains(&exe_name.to_ascii_lowercase())
+}
+
+pub fn terminate_process(exe_name: &str) -> Result<()> {
+    if !is_process_running(exe_name) {
+        return Ok(());
+    }
+
+    let output = StdCommand::new("taskkill")
+        .args(["/IM", exe_name, "/F", "/T"])
+        .output()
+        .with_context(|| format!("failed to run taskkill for {exe_name}"))?;
+
+    if output.status.success() {
+        wait_for_process_exit(exe_name, Duration::from_secs(10))?;
+        return Ok(());
+    }
+    if !is_process_running(exe_name) {
+        wait_for_process_exit(exe_name, Duration::from_secs(10))?;
+        return Ok(());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    bail!("failed to terminate {exe_name}: {stdout}{stderr}");
+}
+
+fn wait_for_process_exit(exe_name: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !is_process_running(exe_name) {
+            thread::sleep(Duration::from_millis(300));
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    bail!("{exe_name} is still running after waiting {timeout:?}");
 }
 
 fn inspect_candidate(channel: DiscordChannel, candidate: CandidateRoot) -> InstallCandidateReport {
@@ -511,6 +559,18 @@ fn apply_proxy_environment(command: &mut TokioCommand, proxy_url: &str) {
 mod tests {
     use super::*;
 
+    fn install_with_update_exe() -> DiscordInstall {
+        DiscordInstall {
+            source: "test".to_string(),
+            channel: DiscordChannel::Stable,
+            root: PathBuf::from(r"C:\Discord"),
+            app_dir: PathBuf::from(r"C:\Discord\app-1.0.9240"),
+            update_exe: Some(PathBuf::from(r"C:\Discord\Update.exe")),
+            exe_path: PathBuf::from(r"C:\Discord\app-1.0.9240\Discord.exe"),
+            exe_name: "Discord.exe".to_string(),
+        }
+    }
+
     #[test]
     fn parses_app_versions() {
         assert_eq!(parse_app_version("app-1.0.9239"), Some(vec![1, 0, 9239]));
@@ -552,5 +612,41 @@ mod tests {
         let value = parse_registry_value_line(line).unwrap();
 
         assert_eq!(value, r"C:\Users\me\AppData\Local\Discord");
+    }
+
+    #[test]
+    fn launch_plan_uses_update_exe_by_default() {
+        let plan = LaunchPlan::new(
+            install_with_update_exe(),
+            "http://127.0.0.1:10809".to_string(),
+            false,
+        );
+
+        let description = plan.describe();
+
+        assert!(description.contains(r"C:\Discord\Update.exe --processStart Discord.exe"));
+        assert!(
+            description.contains("--a=--proxy-server=http://127.0.0.1:10809"),
+            "{description}"
+        );
+    }
+
+    #[test]
+    fn direct_launch_plan_skips_update_exe() {
+        let plan = LaunchPlan::new(
+            install_with_update_exe(),
+            "http://127.0.0.1:10809".to_string(),
+            true,
+        );
+
+        let description = plan.describe();
+
+        assert!(
+            description.contains(
+                r"C:\Discord\app-1.0.9240\Discord.exe --proxy-server=http://127.0.0.1:10809"
+            ),
+            "{description}"
+        );
+        assert!(!description.contains("Update.exe"), "{description}");
     }
 }

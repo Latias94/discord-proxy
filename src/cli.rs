@@ -44,6 +44,26 @@ pub struct LaunchArgs {
     #[arg(long)]
     pub no_bridge: bool,
 
+    /// Start Discord.exe directly instead of going through Update.exe.
+    #[arg(long, visible_alias = "skip-update")]
+    pub direct: bool,
+
+    /// Explicitly enable the version.dll side-load hook. The hook is enabled by default.
+    #[arg(long, conflicts_with = "no_hook")]
+    pub hook: bool,
+
+    /// Do not install the version.dll side-load hook before launching Discord.
+    #[arg(long)]
+    pub no_hook: bool,
+
+    /// Path to the hook DLL to install. Defaults to version.dll next to this binary or in target/<profile>.
+    #[arg(long, value_name = "FILE", conflicts_with = "no_hook")]
+    pub hook_dll: Option<PathBuf>,
+
+    /// Terminate existing Discord processes before launching.
+    #[arg(long)]
+    pub kill_existing: bool,
+
     /// Print the launch plan without starting Discord.
     #[arg(long)]
     pub dry_run: bool,
