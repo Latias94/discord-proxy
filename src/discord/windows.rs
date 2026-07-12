@@ -5,10 +5,12 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command as StdCommand,
-    thread,
-    time::{Duration, Instant},
 };
 use tokio::process::{Child, Command as TokioCommand};
+
+mod process;
+
+pub use process::{is_process_running, terminate_process};
 
 #[derive(Debug, Clone)]
 pub struct DiscordInstall {
@@ -167,60 +169,6 @@ pub fn inspect_candidates(
         .into_iter()
         .map(|candidate| inspect_candidate(channel, candidate))
         .collect()
-}
-
-pub fn is_process_running(exe_name: &str) -> bool {
-    let Ok(output) = StdCommand::new("tasklist")
-        .args(["/FI", &format!("IMAGENAME eq {exe_name}"), "/NH"])
-        .output()
-    else {
-        return false;
-    };
-
-    if !output.status.success() {
-        return false;
-    }
-
-    String::from_utf8_lossy(&output.stdout)
-        .to_ascii_lowercase()
-        .contains(&exe_name.to_ascii_lowercase())
-}
-
-pub fn terminate_process(exe_name: &str) -> Result<()> {
-    if !is_process_running(exe_name) {
-        return Ok(());
-    }
-
-    let output = StdCommand::new("taskkill")
-        .args(["/IM", exe_name, "/F", "/T"])
-        .output()
-        .with_context(|| format!("failed to run taskkill for {exe_name}"))?;
-
-    if output.status.success() {
-        wait_for_process_exit(exe_name, Duration::from_secs(10))?;
-        return Ok(());
-    }
-    if !is_process_running(exe_name) {
-        wait_for_process_exit(exe_name, Duration::from_secs(10))?;
-        return Ok(());
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    bail!("failed to terminate {exe_name}: {stdout}{stderr}");
-}
-
-fn wait_for_process_exit(exe_name: &str, timeout: Duration) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if !is_process_running(exe_name) {
-            thread::sleep(Duration::from_millis(300));
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-
-    bail!("{exe_name} is still running after waiting {timeout:?}");
 }
 
 fn inspect_candidate(channel: DiscordChannel, candidate: CandidateRoot) -> InstallCandidateReport {

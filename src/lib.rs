@@ -94,7 +94,9 @@ async fn launch(args: LaunchArgs, file_config: config::FileConfig) -> Result<()>
     if args.kill_existing {
         terminate_process(install.exe_name())
             .with_context(|| format!("failed to terminate {}", install.exe_name()))?;
-    } else if is_process_running(install.exe_name()) {
+    } else if is_process_running(install.exe_name())
+        .with_context(|| format!("failed to inspect {} processes", install.exe_name()))?
+    {
         tracing::warn!(
             "{} is already running; Discord may reuse the existing process and ignore new proxy arguments",
             install.exe_name()

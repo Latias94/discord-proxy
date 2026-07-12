@@ -83,8 +83,8 @@ mod unsupported {
         Vec::new()
     }
 
-    pub fn is_process_running(_exe_name: &str) -> bool {
-        false
+    pub fn is_process_running(_exe_name: &str) -> Result<bool> {
+        bail!("this MVP currently supports Windows process inspection only")
     }
 
     pub fn terminate_process(_exe_name: &str) -> Result<()> {
