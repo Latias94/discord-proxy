@@ -1,8 +1,12 @@
+use super::DiscordInstall;
 use anyhow::{Context, Result, bail};
 use std::{
+    ffi::OsString,
     io,
     mem::size_of,
+    os::windows::ffi::OsStringExt,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::{Path, PathBuf},
     process, thread,
     time::{Duration, Instant},
 };
@@ -17,8 +21,8 @@ use windows_sys::Win32::{
             TH32CS_SNAPPROCESS,
         },
         Threading::{
-            OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
-            WaitForSingleObject,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
         },
     },
 };
@@ -33,16 +37,38 @@ struct ProcessInfo {
     exe_name: String,
 }
 
-pub fn is_process_running(exe_name: &str) -> Result<bool> {
-    Ok(!matching_process_ids(exe_name)?.is_empty())
+#[derive(Debug)]
+struct ProcessScope {
+    exe_name: String,
+    canonical_root: PathBuf,
 }
 
-pub fn terminate_process(exe_name: &str) -> Result<()> {
+impl ProcessScope {
+    fn for_install(install: &DiscordInstall) -> Result<Self> {
+        Ok(Self {
+            exe_name: install.exe_name().to_string(),
+            canonical_root: install.root().canonicalize().with_context(|| {
+                format!(
+                    "failed to canonicalize Discord root {}",
+                    install.root().display()
+                )
+            })?,
+        })
+    }
+}
+
+pub fn is_process_running(install: &DiscordInstall) -> Result<bool> {
+    let scope = ProcessScope::for_install(install)?;
+    Ok(!matching_process_ids(&scope)?.is_empty())
+}
+
+pub fn terminate_process(install: &DiscordInstall) -> Result<()> {
+    let scope = ProcessScope::for_install(install)?;
     let deadline = Instant::now() + TERMINATION_TIMEOUT;
     let mut empty_snapshots = 0;
 
     loop {
-        let process_ids = matching_process_ids(exe_name)?;
+        let process_ids = matching_process_ids(&scope)?;
         if process_ids.is_empty() {
             empty_snapshots += 1;
             if empty_snapshots >= REQUIRED_EMPTY_SNAPSHOTS {
@@ -53,16 +79,41 @@ pub fn terminate_process(exe_name: &str) -> Result<()> {
         }
 
         empty_snapshots = 0;
-        terminate_process_ids(exe_name, &process_ids, deadline)?;
+        if Instant::now() >= deadline {
+            let process_list = process_ids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "timed out after {TERMINATION_TIMEOUT:?} terminating {}; still running PIDs: {process_list}",
+                scope.exe_name
+            );
+        }
+        terminate_process_ids(&scope, &process_ids, deadline)?;
+        thread::sleep(RESTART_SETTLE_DELAY);
     }
 }
 
-fn matching_process_ids(exe_name: &str) -> Result<Vec<u32>> {
-    Ok(snapshot_processes()?
+fn matching_process_ids(scope: &ProcessScope) -> Result<Vec<u32>> {
+    let mut process_ids = Vec::new();
+    for process in snapshot_processes()?
         .into_iter()
-        .filter(|process| process.exe_name.eq_ignore_ascii_case(exe_name))
-        .map(|process| process.pid)
-        .collect())
+        .filter(|process| process.exe_name.eq_ignore_ascii_case(&scope.exe_name))
+    {
+        let Some(handle) = open_process(process.pid, PROCESS_QUERY_LIMITED_INFORMATION)? else {
+            continue;
+        };
+        if process_handle_matches_scope(&handle, scope).with_context(|| {
+            format!(
+                "failed to validate {} process {}",
+                scope.exe_name, process.pid
+            )
+        })? {
+            process_ids.push(process.pid);
+        }
+    }
+    Ok(process_ids)
 }
 
 fn snapshot_processes() -> Result<Vec<ProcessInfo>> {
@@ -107,25 +158,109 @@ fn snapshot_processes() -> Result<Vec<ProcessInfo>> {
     Ok(processes)
 }
 
-fn terminate_process_ids(exe_name: &str, process_ids: &[u32], deadline: Instant) -> Result<()> {
+fn open_process(pid: u32, access: u32) -> Result<Option<OwnedHandle>> {
+    let raw_handle = unsafe { OpenProcess(access | PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw_handle.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(None);
+        }
+        return Err(error).with_context(|| format!("failed to open process {pid}"));
+    }
+
+    // SAFETY: OpenProcess returned an owned, non-null process handle.
+    Ok(Some(unsafe { OwnedHandle::from_raw_handle(raw_handle) }))
+}
+
+fn process_handle_matches_scope(handle: &OwnedHandle, scope: &ProcessScope) -> Result<bool> {
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => return Ok(false),
+        WAIT_TIMEOUT => {}
+        WAIT_FAILED => {
+            return Err(io::Error::last_os_error()).context("failed to inspect process status");
+        }
+        result => bail!("unexpected process status wait result {result:#x}"),
+    }
+
+    let mut image_path = vec![0_u16; 32_768];
+    let mut image_path_len = image_path.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(
+            handle.as_raw_handle(),
+            0,
+            image_path.as_mut_ptr(),
+            &mut image_path_len,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error()).context("failed to query process image path");
+    }
+    image_path.truncate(image_path_len as usize);
+    let image_path = PathBuf::from(OsString::from_wide(&image_path));
+    image_belongs_to_root(&image_path, &scope.canonical_root)
+}
+
+fn image_belongs_to_root(image_path: &Path, canonical_root: &Path) -> Result<bool> {
+    let canonical_image = match image_path.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to canonicalize {}", image_path.display()));
+        }
+    };
+    let Some(image_dir) = canonical_image.parent() else {
+        return Ok(false);
+    };
+    if image_dir == canonical_root {
+        return Ok(true);
+    }
+
+    Ok(image_dir.parent() == Some(canonical_root) && is_versioned_app_dir(image_dir))
+}
+
+fn is_versioned_app_dir(path: &Path) -> bool {
+    let Some(version) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("app-"))
+    else {
+        return false;
+    };
+    !version.is_empty()
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn terminate_process_ids(
+    scope: &ProcessScope,
+    process_ids: &[u32],
+    deadline: Instant,
+) -> Result<()> {
     let mut handles = Vec::with_capacity(process_ids.len());
 
     for &pid in process_ids {
         if pid == process::id() {
-            bail!("refusing to terminate the current process while matching {exe_name}");
+            bail!(
+                "refusing to terminate the current process while matching {}",
+                scope.exe_name
+            );
         }
 
-        let raw_handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
-        if raw_handle.is_null() {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-                continue;
-            }
-            return Err(error).with_context(|| format!("failed to open {exe_name} process {pid}"));
+        let Some(handle) =
+            open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)?
+        else {
+            continue;
+        };
+        if !process_handle_matches_scope(&handle, scope).with_context(|| {
+            format!(
+                "failed to revalidate {} process {pid} before termination",
+                scope.exe_name
+            )
+        })? {
+            continue;
         }
-
-        // SAFETY: OpenProcess returned an owned, non-null process handle.
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw_handle) };
         handles.push((pid, handle));
     }
 
@@ -137,27 +272,35 @@ fn terminate_process_ids(exe_name: &str, process_ids: &[u32], deadline: Instant)
         let error = io::Error::last_os_error();
         if unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } != WAIT_OBJECT_0 {
             return Err(error)
-                .with_context(|| format!("failed to terminate {exe_name} process {pid}"));
+                .with_context(|| format!("failed to terminate {} process {pid}", scope.exe_name));
         }
     }
 
     for (pid, handle) in handles {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            bail!("timed out terminating {exe_name}; process {pid} is still running");
+            bail!(
+                "timed out terminating {}; process {pid} is still running",
+                scope.exe_name
+            );
         }
 
         match unsafe { WaitForSingleObject(handle.as_raw_handle(), wait_millis(remaining)) } {
             WAIT_OBJECT_0 => {}
             WAIT_TIMEOUT => {
-                bail!("timed out terminating {exe_name}; process {pid} is still running")
+                bail!(
+                    "timed out terminating {}; process {pid} is still running",
+                    scope.exe_name
+                )
             }
             WAIT_FAILED => {
-                return Err(io::Error::last_os_error())
-                    .with_context(|| format!("failed to wait for {exe_name} process {pid}"));
+                return Err(io::Error::last_os_error()).with_context(|| {
+                    format!("failed to wait for {} process {pid}", scope.exe_name)
+                });
             }
             result => bail!(
-                "unexpected wait result {result:#x} while terminating {exe_name} process {pid}"
+                "unexpected wait result {result:#x} while terminating {} process {pid}",
+                scope.exe_name
             ),
         }
     }
@@ -180,13 +323,18 @@ fn wait_millis(duration: Duration) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn detects_current_process_by_executable_name() {
         let current_exe = std::env::current_exe().unwrap();
         let exe_name = current_exe.file_name().unwrap().to_str().unwrap();
+        let scope = ProcessScope {
+            exe_name: exe_name.to_string(),
+            canonical_root: current_exe.parent().unwrap().canonicalize().unwrap(),
+        };
 
-        assert!(is_process_running(exe_name).unwrap());
+        assert!(!matching_process_ids(&scope).unwrap().is_empty());
     }
 
     #[test]
@@ -209,6 +357,27 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(matches, vec![1]);
+    }
+
+    #[test]
+    fn image_scope_accepts_only_portable_or_versioned_children() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("Discord");
+        let app_dir = root.join("app-1.0.2");
+        let unrelated_dir = root.join("staging");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+        let portable_exe = root.join("Discord.exe");
+        let versioned_exe = app_dir.join("Discord.exe");
+        let unrelated_exe = unrelated_dir.join("Discord.exe");
+        for path in [&portable_exe, &versioned_exe, &unrelated_exe] {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        let canonical_root = root.canonicalize().unwrap();
+
+        assert!(image_belongs_to_root(&portable_exe, &canonical_root).unwrap());
+        assert!(image_belongs_to_root(&versioned_exe, &canonical_root).unwrap());
+        assert!(!image_belongs_to_root(&unrelated_exe, &canonical_root).unwrap());
     }
 
     #[test]

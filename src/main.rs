@@ -1,6 +1,16 @@
 use anyhow::Result;
 use clap::Parser;
-use discord_proxy::cli::Cli;
+
+mod app;
+mod bridge;
+mod cli;
+mod config;
+mod discord;
+mod hook;
+mod launch;
+mod proxy;
+
+use cli::Cli;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -9,5 +19,5 @@ async fn main() -> Result<()> {
         .with_level(true)
         .init();
 
-    discord_proxy::run(Cli::parse()).await
+    app::run(Cli::parse()).await
 }

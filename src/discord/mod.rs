@@ -6,8 +6,8 @@ mod windows;
 
 #[cfg(windows)]
 pub use windows::{
-    DiscordInstall, InstallCandidateReport, LaunchPlan, discover_install, inspect_candidates,
-    is_process_running, terminate_process,
+    DiscordInstall, LaunchPlan, discover_install, inspect_candidates, is_process_running,
+    terminate_process,
 };
 
 #[cfg(not(windows))]
@@ -17,7 +17,7 @@ mod unsupported {
     use std::path::Path;
     use tokio::process::Child;
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub struct DiscordInstall;
 
     #[derive(Debug)]
@@ -83,19 +83,19 @@ mod unsupported {
         Vec::new()
     }
 
-    pub fn is_process_running(_exe_name: &str) -> Result<bool> {
+    pub fn is_process_running(_install: &DiscordInstall) -> Result<bool> {
         bail!("this MVP currently supports Windows process inspection only")
     }
 
-    pub fn terminate_process(_exe_name: &str) -> Result<()> {
+    pub fn terminate_process(_install: &DiscordInstall) -> Result<()> {
         bail!("this MVP currently supports Windows process termination only")
     }
 }
 
 #[cfg(not(windows))]
 pub use unsupported::{
-    DiscordInstall, InstallCandidateReport, LaunchPlan, discover_install, inspect_candidates,
-    is_process_running, terminate_process,
+    DiscordInstall, LaunchPlan, discover_install, inspect_candidates, is_process_running,
+    terminate_process,
 };
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

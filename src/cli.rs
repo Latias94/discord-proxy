@@ -56,7 +56,7 @@ pub struct LaunchArgs {
     #[arg(long)]
     pub no_hook: bool,
 
-    /// Path to the hook DLL to install. Defaults to version.dll next to this binary or in target/<profile>.
+    /// Path to a custom discord-proxy hook DLL build. Defaults to discord_proxy_hook.dll next to this binary.
     #[arg(long, value_name = "FILE", conflicts_with = "no_hook")]
     pub hook_dll: Option<PathBuf>,
 

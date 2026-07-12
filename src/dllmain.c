@@ -2,6 +2,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #include <wchar.h>
 #include <ctype.h>
@@ -16,6 +17,14 @@
 #define DNS_MAP_MAX 512
 #define CONNECT_RESPONSE_MAX 1024
 #define TUNNEL_TIMEOUT_MS 10000
+#define HOOK_PATH_MAX 4096
+#define HOOK_CONFIG_NAME L"discord-proxy-hook.ini"
+#define HOOK_OWNER_NAME L"discord-proxy-hook.owner"
+#define HOOK_LOG_NAME L"discord-proxy-hook.log"
+#define HOOK_STATUS_PREFIX L"discord-proxy-hook."
+#define HOOK_BINARY_MARKER "discord-proxy-hook:binary:v1"
+#define HOOK_STARTUP_TIMEOUT_MS 12000ULL
+#define HOOK_POLL_INTERVAL_MS 250UL
 
 typedef enum proxy_kind {
     PROXY_KIND_NONE = 0,
@@ -43,7 +52,6 @@ typedef enum tunnel_state {
 typedef struct socket_item {
     SOCKET socket;
     struct sockaddr_storage target;
-    int target_len;
     char target_host[PROXY_HOST_MAX];
     BOOL has_target_host;
     tunnel_state_t state;
@@ -52,14 +60,20 @@ typedef struct socket_item {
 
 typedef struct dns_map_item {
     struct sockaddr_storage addr;
-    int addr_len;
     char host[PROXY_HOST_MAX];
     ULONGLONG created_at;
 } dns_map_item_t;
 
 static wchar_t g_proxy[PROXY_TEXT_MAX] = {0};
+static wchar_t g_run_id[128] = {0};
 static volatile LONG g_has_proxy = 0;
 static volatile LONG g_log_lock = 0;
+static HINSTANCE g_module = NULL;
+static SRWLOCK g_reconcile_lock = SRWLOCK_INIT;
+static wchar_t g_module_path[HOOK_PATH_MAX] = {0};
+static wchar_t g_module_dir[HOOK_PATH_MAX] = {0};
+static wchar_t g_install_root[HOOK_PATH_MAX] = {0};
+static const char g_binary_owner_marker[] = HOOK_BINARY_MARKER;
 static proxy_config_t g_proxy_config;
 static CRITICAL_SECTION g_socket_lock;
 static BOOL g_socket_lock_ready = FALSE;
@@ -74,21 +88,171 @@ static int (WSAAPI* g_real_recv)(SOCKET, char*, int, int) = recv;
 static int (WSAAPI* g_real_wsa_send)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE) = WSASend;
 static int (WSAAPI* g_real_getaddrinfo)(PCSTR, PCSTR, const ADDRINFOA*, PADDRINFOA*) = getaddrinfo;
 static int (WSAAPI* g_real_closesocket)(SOCKET) = closesocket;
+static BOOL(WINAPI* g_real_create_process_w)(
+    LPCWSTR,
+    LPWSTR,
+    LPSECURITY_ATTRIBUTES,
+    LPSECURITY_ATTRIBUTES,
+    BOOL,
+    DWORD,
+    LPVOID,
+    LPCWSTR,
+    LPSTARTUPINFOW,
+    LPPROCESS_INFORMATION) = CreateProcessW;
+
+#define PATCH_GET_ENVIRONMENT 0x00000001UL
+#define PATCH_CONNECT 0x00000002UL
+#define PATCH_WSA_CONNECT 0x00000004UL
+#define PATCH_SEND 0x00000008UL
+#define PATCH_WSA_SEND 0x00000010UL
+#define PATCH_GETADDRINFO 0x00000020UL
+#define PATCH_CLOSESOCKET 0x00000040UL
+#define PATCH_CREATE_PROCESS 0x00000080UL
+#define PATCH_CONNECT_ANY (PATCH_CONNECT | PATCH_WSA_CONNECT)
+#define PATCH_SEND_ANY (PATCH_SEND | PATCH_WSA_SEND)
+
+typedef enum patch_result {
+    PATCH_RESULT_ALREADY_PATCHED = 0,
+    PATCH_RESULT_PATCHED,
+    PATCH_RESULT_FAILED
+} patch_result_t;
+
+typedef struct patch_report {
+    DWORD seen;
+    DWORD applied;
+    DWORD failed;
+    BOOL module_found;
+} patch_report_t;
+
+typedef enum hook_config_state {
+    HOOK_CONFIG_EXPLICIT_DISABLED = 0,
+    HOOK_CONFIG_ENABLED_VALID,
+    HOOK_CONFIG_INVALID
+} hook_config_state_t;
+
+typedef enum hook_process_role {
+    HOOK_PROCESS_ROLE_UNKNOWN = 0,
+    HOOK_PROCESS_ROLE_UPDATER_HOST,
+    HOOK_PROCESS_ROLE_AUXILIARY
+} hook_process_role_t;
+
+typedef enum hook_startup_state {
+    HOOK_STARTUP_INVALID = -1,
+    HOOK_STARTUP_BYPASS = 0,
+    HOOK_STARTUP_CONFIGURED = 1
+} hook_startup_state_t;
+
+typedef enum hook_install_layout {
+    HOOK_INSTALL_LAYOUT_INVALID = 0,
+    HOOK_INSTALL_LAYOUT_VERSIONED,
+    HOOK_INSTALL_LAYOUT_PORTABLE
+} hook_install_layout_t;
+
+typedef enum hook_child_hint {
+    HOOK_CHILD_HINT_UNKNOWN = 0,
+    HOOK_CHILD_HINT_DISCORD,
+    HOOK_CHILD_HINT_OTHER
+} hook_child_hint_t;
+
+typedef enum hook_file_match {
+    HOOK_FILE_MATCH_ERROR = -1,
+    HOOK_FILE_MATCH_NO = 0,
+    HOOK_FILE_MATCH_YES = 1
+} hook_file_match_t;
+
+typedef enum hook_target_dll_state {
+    HOOK_TARGET_DLL_ERROR = -1,
+    HOOK_TARGET_DLL_CURRENT = 0,
+    HOOK_TARGET_DLL_REPLACE = 1
+} hook_target_dll_state_t;
+
+static hook_install_layout_t g_install_layout = HOOK_INSTALL_LAYOUT_INVALID;
+
+static BOOL write_hook_status(LPCSTR state, const patch_report_t* report, DWORD error);
 
 typedef struct import_patch {
+    LPCSTR library;
     LPCSTR name;
     FARPROC original;
     FARPROC replacement;
+    DWORD bit;
 } import_patch_t;
+
+int discord_proxy_hook_classify_command_line(LPCWSTR command_line) {
+    LPWSTR* arguments;
+    int argument_count = 0;
+    hook_process_role_t role = HOOK_PROCESS_ROLE_UPDATER_HOST;
+
+    if (command_line == NULL || command_line[0] == L'\0') {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return HOOK_PROCESS_ROLE_UNKNOWN;
+    }
+
+    arguments = CommandLineToArgvW(command_line, &argument_count);
+    if (arguments == NULL) {
+        return HOOK_PROCESS_ROLE_UNKNOWN;
+    }
+
+    for (int index = 1; index < argument_count; index++) {
+        LPCWSTR argument = arguments[index];
+        if ((_wcsnicmp(argument, L"--type=", 7) == 0 && argument[7] != L'\0') ||
+            (lstrcmpiW(argument, L"--type") == 0 &&
+             index + 1 < argument_count && arguments[index + 1][0] != L'\0')) {
+            role = HOOK_PROCESS_ROLE_AUXILIARY;
+            break;
+        }
+    }
+
+    LocalFree(arguments);
+    return role;
+}
+
+void discord_proxy_hook_runtime_anchor(void) {
+}
 
 static BOOL is_proxy_env_name(LPCWSTR name) {
     return name != NULL &&
         (lstrcmpiW(name, L"HTTP_PROXY") == 0 ||
          lstrcmpiW(name, L"HTTPS_PROXY") == 0 ||
-         lstrcmpiW(name, L"ALL_PROXY") == 0 ||
-         lstrcmpiW(name, L"http_proxy") == 0 ||
-         lstrcmpiW(name, L"https_proxy") == 0 ||
-         lstrcmpiW(name, L"all_proxy") == 0);
+         lstrcmpiW(name, L"ALL_PROXY") == 0);
+}
+
+static BOOL module_sibling_path(LPCWSTR file_name, LPWSTR output, DWORD output_len) {
+    DWORD len;
+    wchar_t* separator;
+    size_t file_name_len;
+
+    if (g_module == NULL || file_name == NULL || output == NULL || output_len == 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    len = GetModuleFileNameW(g_module, output, output_len);
+    if (len == 0 || len >= output_len) {
+        if (len >= output_len) {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        }
+        return FALSE;
+    }
+
+    separator = wcsrchr(output, L'\\');
+    if (separator == NULL) {
+        separator = wcsrchr(output, L'/');
+    }
+    if (separator == NULL) {
+        SetLastError(ERROR_BAD_PATHNAME);
+        return FALSE;
+    }
+
+    file_name_len = wcslen(file_name);
+    if ((size_t)(separator - output + 1) + file_name_len + 1 > output_len) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+
+    separator[1] = L'\0';
+    wcscat_s(output, output_len, file_name);
+    return TRUE;
 }
 
 static DWORD WINAPI hook_get_environment_variable_w(LPCWSTR name, LPWSTR buffer, DWORD size) {
@@ -115,6 +279,7 @@ static void debug_log_a(const char* message) {
     DWORD written;
     SYSTEMTIME time;
     char prefix[128];
+    wchar_t log_path[HOOK_PATH_MAX];
 
     OutputDebugStringA("discord-proxy-hook: ");
     OutputDebugStringA(message);
@@ -124,8 +289,13 @@ static void debug_log_a(const char* message) {
         Sleep(1);
     }
 
-    file = CreateFileA(
-        ".\\discord-proxy-hook.log",
+    if (!module_sibling_path(HOOK_LOG_NAME, log_path, HOOK_PATH_MAX)) {
+        InterlockedExchange(&g_log_lock, 0);
+        return;
+    }
+
+    file = CreateFileW(
+        log_path,
         FILE_APPEND_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL,
@@ -406,75 +576,11 @@ static BOOL module_is_updater_node(const MODULEENTRY32W* entry) {
          ends_with_ignore_case(entry->szExePath, L"\\updater.node"));
 }
 
-static BOOL copy_proxy_value(LPCWSTR start, LPWSTR output, DWORD output_len) {
-    DWORD written = 0;
-
-    if (output_len == 0) {
-        return FALSE;
-    }
-
-    if (*start == L'"') {
-        start++;
-        while (*start != L'\0' && *start != L'"' && written + 1 < output_len) {
-            output[written++] = *start++;
-        }
-    } else {
-        while (*start != L'\0' && *start != L' ' && *start != L'\t' && written + 1 < output_len) {
-            output[written++] = *start++;
-        }
-    }
-
-    output[written] = L'\0';
-    return written > 0;
-}
-
-static BOOL proxy_from_command_line(LPWSTR output, DWORD output_len) {
-    static const wchar_t marker[] = L"--proxy-server";
-    LPCWSTR command_line = GetCommandLineW();
-    LPCWSTR start = wcsstr(command_line, marker);
-
-    if (start == NULL) {
-        return FALSE;
-    }
-
-    start += (sizeof(marker) / sizeof(marker[0])) - 1;
-    while (*start == L' ' || *start == L'\t') {
-        start++;
-    }
-    while (*start == L'=') {
-        start++;
-        while (*start == L' ' || *start == L'\t') {
-            start++;
-        }
-    }
-
-    if (*start == L'\0') {
-        return FALSE;
-    }
-
-    return copy_proxy_value(start, output, output_len);
-}
-
-static BOOL proxy_from_ini(LPWSTR output, DWORD output_len) {
-    DWORD len = GetPrivateProfileStringW(
-        L"Config",
-        L"Proxy",
-        L"",
-        output,
-        output_len,
-        L".\\proxy.ini");
-
-    return len > 0;
-}
-
 static void set_proxy_environment(LPCWSTR proxy) {
     static const wchar_t* keys[] = {
         L"HTTP_PROXY",
         L"HTTPS_PROXY",
         L"ALL_PROXY",
-        L"http_proxy",
-        L"https_proxy",
-        L"all_proxy",
     };
 
     for (int i = 0; i < (int)(sizeof(keys) / sizeof(keys[0])); i++) {
@@ -482,15 +588,106 @@ static void set_proxy_environment(LPCWSTR proxy) {
     }
 }
 
-static BOOL init_proxy_config(void) {
-    if (!proxy_from_command_line(g_proxy, (DWORD)(sizeof(g_proxy) / sizeof(g_proxy[0]))) &&
-        !proxy_from_ini(g_proxy, (DWORD)(sizeof(g_proxy) / sizeof(g_proxy[0])))) {
+static BOOL read_hook_profile_value(
+    LPCWSTR config_path,
+    LPCWSTR key,
+    LPWSTR output,
+    DWORD output_len) {
+    DWORD len;
+
+    if (config_path == NULL || key == NULL || output == NULL || output_len < 2) {
+        SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
-    if (!parse_proxy_url_w(g_proxy, &g_proxy_config)) {
-        debug_log_a("proxy config parse failed");
+    output[0] = L'\0';
+    len = GetPrivateProfileStringW(L"Hook", key, L"", output, output_len, config_path);
+    if (len == 0 || len >= output_len - 1) {
+        SetLastError(ERROR_INVALID_DATA);
         return FALSE;
+    }
+    return TRUE;
+}
+
+static hook_config_state_t init_proxy_config(DWORD* error) {
+    wchar_t config_path[HOOK_PATH_MAX];
+    wchar_t schema[16];
+    wchar_t enabled[16];
+    DWORD attributes;
+    BOOL run_id_valid;
+
+    if (error == NULL) {
+        return HOOK_CONFIG_INVALID;
+    }
+
+    *error = ERROR_INVALID_DATA;
+    g_proxy[0] = L'\0';
+    g_run_id[0] = L'\0';
+    ZeroMemory(&g_proxy_config, sizeof(g_proxy_config));
+    InterlockedExchange(&g_has_proxy, 0);
+
+    if (!module_sibling_path(HOOK_CONFIG_NAME, config_path, HOOK_PATH_MAX)) {
+        *error = GetLastError();
+        return HOOK_CONFIG_INVALID;
+    }
+
+    attributes = GetFileAttributesW(config_path);
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        *error = GetLastError();
+        return HOOK_CONFIG_INVALID;
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        *error = ERROR_INVALID_DATA;
+        return HOOK_CONFIG_INVALID;
+    }
+
+    run_id_valid = read_hook_profile_value(
+        config_path,
+        L"RunId",
+        g_run_id,
+        (DWORD)(sizeof(g_run_id) / sizeof(g_run_id[0])));
+
+    if (!read_hook_profile_value(config_path, L"Schema", schema, (DWORD)(sizeof(schema) / sizeof(schema[0]))) ||
+        lstrcmpW(schema, L"1") != 0) {
+        *error = ERROR_REVISION_MISMATCH;
+        debug_log_a("hook config has no supported Schema value");
+        return HOOK_CONFIG_INVALID;
+    }
+    if (!read_hook_profile_value(config_path, L"Enabled", enabled, (DWORD)(sizeof(enabled) / sizeof(enabled[0])))) {
+        *error = ERROR_INVALID_DATA;
+        debug_log_a("hook config has no valid Enabled value");
+        return HOOK_CONFIG_INVALID;
+    }
+    if (lstrcmpW(enabled, L"0") == 0) {
+        debug_log_a("hook explicitly disabled");
+        return HOOK_CONFIG_EXPLICIT_DISABLED;
+    }
+    if (lstrcmpW(enabled, L"1") != 0) {
+        *error = ERROR_INVALID_DATA;
+        debug_log_a("hook config has an unsupported Enabled value");
+        return HOOK_CONFIG_INVALID;
+    }
+    if (!run_id_valid) {
+        g_run_id[0] = L'\0';
+        *error = ERROR_INVALID_DATA;
+        debug_log_a("enabled hook has no valid RunId value");
+        return HOOK_CONFIG_INVALID;
+    }
+
+    if (!read_hook_profile_value(
+            config_path,
+            L"Proxy",
+            g_proxy,
+            (DWORD)(sizeof(g_proxy) / sizeof(g_proxy[0])))) {
+        *error = ERROR_INVALID_DATA;
+        debug_log_a("enabled hook has no valid Proxy value");
+        return HOOK_CONFIG_INVALID;
+    }
+
+    if (!parse_proxy_url_w(g_proxy, &g_proxy_config)) {
+        *error = ERROR_INVALID_DATA;
+        debug_log_a("proxy config parse failed");
+        return HOOK_CONFIG_INVALID;
     }
 
     InterlockedExchange(&g_has_proxy, 1);
@@ -501,7 +698,40 @@ static BOOL init_proxy_config(void) {
         g_proxy_config.host,
         (unsigned int)g_proxy_config.port,
         (int)g_proxy_config.has_auth);
-    return TRUE;
+    *error = ERROR_SUCCESS;
+    return HOOK_CONFIG_ENABLED_VALID;
+}
+
+int discord_proxy_hook_prepare_startup(LPCWSTR command_line, DWORD* error) {
+    hook_process_role_t process_role;
+    hook_config_state_t config_state;
+
+    if (error == NULL) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return HOOK_STARTUP_INVALID;
+    }
+    *error = ERROR_SUCCESS;
+
+    process_role = (hook_process_role_t)discord_proxy_hook_classify_command_line(command_line);
+    if (process_role == HOOK_PROCESS_ROLE_AUXILIARY) {
+        return HOOK_STARTUP_BYPASS;
+    }
+    if (process_role != HOOK_PROCESS_ROLE_UPDATER_HOST) {
+        *error = GetLastError();
+        if (*error == ERROR_SUCCESS) {
+            *error = ERROR_INVALID_DATA;
+        }
+        return HOOK_STARTUP_INVALID;
+    }
+
+    config_state = init_proxy_config(error);
+    if (config_state == HOOK_CONFIG_EXPLICIT_DISABLED) {
+        return HOOK_STARTUP_BYPASS;
+    }
+    if (config_state == HOOK_CONFIG_INVALID) {
+        return HOOK_STARTUP_INVALID;
+    }
+    return HOOK_STARTUP_CONFIGURED;
 }
 
 static BOOL wait_socket(SOCKET socket, BOOL writable, DWORD timeout_ms) {
@@ -782,7 +1012,6 @@ static void remember_dns_mappings(PCSTR node_name, PADDRINFOA result) {
         index = find_free_dns_slot_locked();
         ZeroMemory(&g_dns_map[index], sizeof(g_dns_map[index]));
         CopyMemory(&g_dns_map[index].addr, cursor->ai_addr, cursor->ai_addrlen);
-        g_dns_map[index].addr_len = (int)cursor->ai_addrlen;
         copy_slice(g_dns_map[index].host, sizeof(g_dns_map[index].host), node_name, strlen(node_name));
         g_dns_map[index].created_at = GetTickCount64();
     }
@@ -1196,7 +1425,6 @@ static void track_socket(SOCKET socket, const struct sockaddr* target, int targe
     ZeroMemory(&g_socket_items[index], sizeof(g_socket_items[index]));
     g_socket_items[index].socket = socket;
     CopyMemory(&g_socket_items[index].target, target, target_len);
-    g_socket_items[index].target_len = target_len;
     if (has_mapped_host) {
         copy_slice(g_socket_items[index].target_host, sizeof(g_socket_items[index].target_host), mapped_host, strlen(mapped_host));
         g_socket_items[index].has_target_host = TRUE;
@@ -1362,20 +1590,34 @@ static BOOL ensure_tunnel_ready(SOCKET socket) {
 
 static int proxy_connect_common(SOCKET socket, const struct sockaddr* name, int namelen, BOOL use_wsa_connect, LPWSABUF caller_data, LPWSABUF callee_data, LPQOS sqos, LPQOS gqos) {
     struct sockaddr_storage proxy_addr;
+    BOOL proxy_target;
     int proxy_len = 0;
     int ret;
     int error;
 
-    if (!should_proxy_target(name, namelen) ||
-        !resolve_proxy_address(name->sa_family, &proxy_addr, &proxy_len)) {
-        int fallback_error = WSAGetLastError();
-        if (should_proxy_target(name, namelen)) {
-            debug_log_format("proxy resolve failed family=%d error=%d", name->sa_family, fallback_error);
-        }
+    proxy_target = should_proxy_target(name, namelen);
+    if (!proxy_target) {
         if (use_wsa_connect) {
             return g_real_wsa_connect(socket, name, namelen, caller_data, callee_data, sqos, gqos);
         }
         return g_real_connect(socket, name, namelen);
+    }
+
+    if (use_wsa_connect &&
+        ((caller_data != NULL && caller_data->len != 0) || callee_data != NULL || sqos != NULL || gqos != NULL)) {
+        debug_log_a("WSAConnect CallerData/QOS is unsupported; proxied connection blocked");
+        WSASetLastError(WSAEOPNOTSUPP);
+        return SOCKET_ERROR;
+    }
+
+    if (!resolve_proxy_address(name->sa_family, &proxy_addr, &proxy_len)) {
+        error = WSAGetLastError();
+        if (error == 0) {
+            error = WSAHOST_NOT_FOUND;
+        }
+        debug_log_format("proxy resolve failed family=%d error=%d; direct connection blocked", name->sa_family, error);
+        WSASetLastError(error);
+        return SOCKET_ERROR;
     }
 
     if (use_wsa_connect) {
@@ -1439,6 +1681,658 @@ static int WSAAPI hook_closesocket(SOCKET socket) {
     return g_real_closesocket(socket);
 }
 
+static LPCWSTR path_file_name(LPCWSTR path) {
+    LPCWSTR separator;
+
+    if (path == NULL) {
+        return NULL;
+    }
+    separator = wcsrchr(path, L'\\');
+    if (separator == NULL) {
+        separator = wcsrchr(path, L'/');
+    }
+    return separator == NULL ? path : separator + 1;
+}
+
+static BOOL copy_parent_path(LPCWSTR path, LPWSTR output, size_t output_len) {
+    wchar_t* separator;
+
+    if (path == NULL || output == NULL || output_len == 0 || wcslen(path) >= output_len) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    wcscpy_s(output, output_len, path);
+    separator = wcsrchr(output, L'\\');
+    if (separator == NULL) {
+        separator = wcsrchr(output, L'/');
+    }
+    if (separator == NULL || separator == output) {
+        SetLastError(ERROR_BAD_PATHNAME);
+        return FALSE;
+    }
+    *separator = L'\0';
+    return TRUE;
+}
+
+static BOOL combine_path(LPCWSTR directory, LPCWSTR file_name, LPWSTR output, size_t output_len) {
+    size_t directory_len;
+    size_t file_name_len;
+    BOOL needs_separator;
+
+    if (directory == NULL || file_name == NULL || output == NULL || output_len == 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    directory_len = wcslen(directory);
+    file_name_len = wcslen(file_name);
+    needs_separator = directory_len > 0 && directory[directory_len - 1] != L'\\' && directory[directory_len - 1] != L'/';
+    if (directory_len + (needs_separator ? 1 : 0) + file_name_len + 1 > output_len) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+
+    wcscpy_s(output, output_len, directory);
+    if (needs_separator) {
+        wcscat_s(output, output_len, L"\\");
+    }
+    wcscat_s(output, output_len, file_name);
+    return TRUE;
+}
+
+static BOOL is_versioned_app_name(LPCWSTR name) {
+    LPCWSTR cursor;
+    BOOL has_digit = FALSE;
+
+    if (name == NULL || _wcsnicmp(name, L"app-", 4) != 0) {
+        return FALSE;
+    }
+    cursor = name + 4;
+    if (*cursor == L'\0') {
+        return FALSE;
+    }
+    for (; *cursor != L'\0'; cursor++) {
+        if (*cursor >= L'0' && *cursor <= L'9') {
+            has_digit = TRUE;
+            continue;
+        }
+        if (*cursor != L'.' || !has_digit || cursor[1] == L'\0') {
+            return FALSE;
+        }
+        has_digit = FALSE;
+    }
+    return has_digit;
+}
+
+static BOOL is_discord_executable_name(LPCWSTR name) {
+    return name != NULL &&
+        (lstrcmpiW(name, L"Discord.exe") == 0 ||
+         lstrcmpiW(name, L"DiscordCanary.exe") == 0 ||
+         lstrcmpiW(name, L"DiscordPTB.exe") == 0 ||
+         lstrcmpiW(name, L"DiscordDevelopment.exe") == 0);
+}
+
+static BOOL looks_like_discord_executable_name(LPCWSTR name) {
+    size_t len;
+
+    if (name == NULL) {
+        return FALSE;
+    }
+    len = wcslen(name);
+    return len >= 11 && _wcsnicmp(name, L"Discord", 7) == 0 &&
+        _wcsicmp(name + len - 4, L".exe") == 0;
+}
+
+static BOOL is_complete_executable_name(LPCWSTR name) {
+    size_t len;
+
+    if (name == NULL) {
+        return FALSE;
+    }
+    len = wcslen(name);
+    return len > 4 && _wcsicmp(name + len - 4, L".exe") == 0;
+}
+
+int discord_proxy_hook_classify_child_hint(
+    LPCWSTR application_name,
+    LPCWSTR command_line) {
+    LPCWSTR executable_name;
+    LPWSTR* arguments;
+    int argument_count = 0;
+    hook_child_hint_t hint;
+
+    if (application_name != NULL && application_name[0] != L'\0') {
+        executable_name = path_file_name(application_name);
+        if (looks_like_discord_executable_name(executable_name)) {
+            return HOOK_CHILD_HINT_DISCORD;
+        }
+        return is_complete_executable_name(executable_name)
+            ? HOOK_CHILD_HINT_OTHER
+            : HOOK_CHILD_HINT_UNKNOWN;
+    }
+    if (command_line == NULL || command_line[0] == L'\0') {
+        return HOOK_CHILD_HINT_UNKNOWN;
+    }
+
+    arguments = CommandLineToArgvW(command_line, &argument_count);
+    if (arguments == NULL || argument_count == 0 || arguments[0][0] == L'\0') {
+        if (arguments != NULL) {
+            LocalFree(arguments);
+        }
+        return HOOK_CHILD_HINT_UNKNOWN;
+    }
+
+    executable_name = path_file_name(arguments[0]);
+    if (looks_like_discord_executable_name(executable_name)) {
+        hint = HOOK_CHILD_HINT_DISCORD;
+    } else if (is_complete_executable_name(executable_name)) {
+        hint = HOOK_CHILD_HINT_OTHER;
+    } else {
+        hint = HOOK_CHILD_HINT_UNKNOWN;
+    }
+    LocalFree(arguments);
+    return hint;
+}
+
+int discord_proxy_hook_resolve_install_root(
+    LPCWSTR module_dir,
+    LPCWSTR process_path,
+    LPWSTR install_root,
+    size_t install_root_len) {
+    wchar_t process_dir[HOOK_PATH_MAX];
+
+    if (module_dir == NULL || module_dir[0] == L'\0' ||
+        process_path == NULL || process_path[0] == L'\0' ||
+        install_root == NULL || install_root_len == 0 ||
+        !is_discord_executable_name(path_file_name(process_path)) ||
+        !copy_parent_path(process_path, process_dir, HOOK_PATH_MAX) ||
+        lstrcmpiW(process_dir, module_dir) != 0) {
+        if (install_root != NULL && install_root_len > 0) {
+            install_root[0] = L'\0';
+        }
+        SetLastError(ERROR_BAD_PATHNAME);
+        return HOOK_INSTALL_LAYOUT_INVALID;
+    }
+
+    if (is_versioned_app_name(path_file_name(module_dir))) {
+        if (!copy_parent_path(module_dir, install_root, install_root_len)) {
+            return HOOK_INSTALL_LAYOUT_INVALID;
+        }
+        return HOOK_INSTALL_LAYOUT_VERSIONED;
+    }
+
+    if (wcslen(module_dir) >= install_root_len) {
+        install_root[0] = L'\0';
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return HOOK_INSTALL_LAYOUT_INVALID;
+    }
+    wcscpy_s(install_root, install_root_len, module_dir);
+    return HOOK_INSTALL_LAYOUT_PORTABLE;
+}
+
+static BOOL initialize_install_paths(void) {
+    DWORD len = GetModuleFileNameW(g_module, g_module_path, HOOK_PATH_MAX);
+    wchar_t process_path[HOOK_PATH_MAX];
+    DWORD process_len = GetModuleFileNameW(NULL, process_path, HOOK_PATH_MAX);
+
+    if (len == 0 || len >= HOOK_PATH_MAX ||
+        !copy_parent_path(g_module_path, g_module_dir, HOOK_PATH_MAX) ||
+        process_len == 0 || process_len >= HOOK_PATH_MAX) {
+        SetLastError(ERROR_BAD_PATHNAME);
+        goto failure;
+    }
+    g_install_layout = (hook_install_layout_t)discord_proxy_hook_resolve_install_root(
+        g_module_dir,
+        process_path,
+        g_install_root,
+        HOOK_PATH_MAX);
+    if (g_install_layout == HOOK_INSTALL_LAYOUT_INVALID) {
+        goto failure;
+    }
+    return TRUE;
+
+failure:
+    g_module_path[0] = L'\0';
+    g_module_dir[0] = L'\0';
+    g_install_root[0] = L'\0';
+    g_install_layout = HOOK_INSTALL_LAYOUT_INVALID;
+    return FALSE;
+}
+
+static int classify_managed_discord_child(LPCWSTR image_path, LPWSTR app_dir, size_t app_dir_len) {
+    wchar_t child_root[HOOK_PATH_MAX];
+    DWORD attributes;
+
+    if (g_install_layout == HOOK_INSTALL_LAYOUT_INVALID ||
+        g_install_root[0] == L'\0' ||
+        !is_discord_executable_name(path_file_name(image_path)) ||
+        !copy_parent_path(image_path, app_dir, app_dir_len)) {
+        return 0;
+    }
+    if (g_install_layout == HOOK_INSTALL_LAYOUT_PORTABLE) {
+        if (lstrcmpiW(app_dir, g_module_dir) != 0) {
+            return 0;
+        }
+    } else if (!is_versioned_app_name(path_file_name(app_dir)) ||
+               !copy_parent_path(app_dir, child_root, HOOK_PATH_MAX) ||
+               lstrcmpiW(child_root, g_install_root) != 0) {
+        return 0;
+    }
+
+    attributes = GetFileAttributesW(app_dir);
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return -1;
+    }
+    return 1;
+}
+
+static BOOL regular_file_exists(LPCWSTR path) {
+    DWORD attributes = GetFileAttributesW(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        return FALSE;
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        SetLastError(ERROR_DIRECTORY);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static hook_file_match_t compare_files(LPCWSTR left_path, LPCWSTR right_path) {
+    HANDLE left = INVALID_HANDLE_VALUE;
+    HANDLE right = INVALID_HANDLE_VALUE;
+    LARGE_INTEGER left_size;
+    LARGE_INTEGER right_size;
+    BYTE left_buffer[16384];
+    BYTE right_buffer[16384];
+    hook_file_match_t result = HOOK_FILE_MATCH_ERROR;
+    DWORD error = ERROR_SUCCESS;
+
+    left = CreateFileW(left_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (left == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        goto cleanup;
+    }
+    right = CreateFileW(right_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (right == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        goto cleanup;
+    }
+    if (!GetFileSizeEx(left, &left_size) || !GetFileSizeEx(right, &right_size)) {
+        error = GetLastError();
+        goto cleanup;
+    }
+    if (left_size.QuadPart != right_size.QuadPart) {
+        result = HOOK_FILE_MATCH_NO;
+        goto cleanup;
+    }
+
+    for (;;) {
+        DWORD left_read = 0;
+        DWORD right_read = 0;
+        if (!ReadFile(left, left_buffer, sizeof(left_buffer), &left_read, NULL)) {
+            error = GetLastError();
+            goto cleanup;
+        }
+        if (!ReadFile(right, right_buffer, sizeof(right_buffer), &right_read, NULL)) {
+            error = GetLastError();
+            goto cleanup;
+        }
+        if (left_read != right_read || memcmp(left_buffer, right_buffer, left_read) != 0) {
+            result = HOOK_FILE_MATCH_NO;
+            goto cleanup;
+        }
+        if (left_read == 0) {
+            result = HOOK_FILE_MATCH_YES;
+            break;
+        }
+    }
+
+cleanup:
+    if (left != INVALID_HANDLE_VALUE) {
+        CloseHandle(left);
+    }
+    if (right != INVALID_HANDLE_VALUE) {
+        CloseHandle(right);
+    }
+    if (result == HOOK_FILE_MATCH_ERROR) {
+        SetLastError(error == ERROR_SUCCESS ? ERROR_READ_FAULT : error);
+    }
+    return result;
+}
+
+static hook_file_match_t file_contains_bytes(LPCWSTR path, const BYTE* needle, DWORD needle_len) {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    BYTE buffer[16384];
+    DWORD carry = 0;
+    DWORD error = ERROR_SUCCESS;
+    hook_file_match_t result = HOOK_FILE_MATCH_ERROR;
+
+    if (path == NULL || needle == NULL || needle_len == 0 || needle_len >= sizeof(buffer)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return HOOK_FILE_MATCH_ERROR;
+    }
+
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return HOOK_FILE_MATCH_ERROR;
+    }
+
+    for (;;) {
+        DWORD bytes_read = 0;
+        DWORD total;
+        if (!ReadFile(file, buffer + carry, (DWORD)sizeof(buffer) - carry, &bytes_read, NULL)) {
+            error = GetLastError();
+            goto cleanup;
+        }
+        total = carry + bytes_read;
+        if (total >= needle_len) {
+            for (DWORD index = 0; index <= total - needle_len; index++) {
+                if (memcmp(buffer + index, needle, needle_len) == 0) {
+                    result = HOOK_FILE_MATCH_YES;
+                    goto cleanup;
+                }
+            }
+        }
+        if (bytes_read == 0) {
+            result = HOOK_FILE_MATCH_NO;
+            goto cleanup;
+        }
+        carry = total < needle_len - 1 ? total : needle_len - 1;
+        if (carry > 0) {
+            memmove(buffer, buffer + total - carry, carry);
+        }
+    }
+
+cleanup:
+    CloseHandle(file);
+    if (result == HOOK_FILE_MATCH_ERROR) {
+        SetLastError(error == ERROR_SUCCESS ? ERROR_READ_FAULT : error);
+    }
+    return result;
+}
+
+static hook_file_match_t target_dll_is_owned(LPCWSTR target_dll) {
+    static const char legacy_log_marker[] = "discord-proxy-hook.log";
+    static const char legacy_config_marker[] = ".\\proxy.ini";
+    static const wchar_t legacy_log_marker_wide[] = L"discord-proxy-hook.log";
+    static const wchar_t legacy_config_marker_wide[] = L".\\proxy.ini";
+    hook_file_match_t match;
+    hook_file_match_t log_match;
+    hook_file_match_t config_match;
+
+    match = file_contains_bytes(
+        target_dll,
+        (const BYTE*)HOOK_BINARY_MARKER,
+        (DWORD)(sizeof(HOOK_BINARY_MARKER) - 1));
+    if (match != HOOK_FILE_MATCH_NO) {
+        return match;
+    }
+
+    log_match = file_contains_bytes(
+        target_dll,
+        (const BYTE*)legacy_log_marker,
+        (DWORD)(sizeof(legacy_log_marker) - 1));
+    if (log_match == HOOK_FILE_MATCH_NO) {
+        log_match = file_contains_bytes(
+            target_dll,
+            (const BYTE*)legacy_log_marker_wide,
+            (DWORD)(sizeof(legacy_log_marker_wide) - sizeof(wchar_t)));
+    }
+    if (log_match != HOOK_FILE_MATCH_YES) {
+        return log_match;
+    }
+
+    config_match = file_contains_bytes(
+        target_dll,
+        (const BYTE*)legacy_config_marker,
+        (DWORD)(sizeof(legacy_config_marker) - 1));
+    if (config_match == HOOK_FILE_MATCH_NO) {
+        config_match = file_contains_bytes(
+            target_dll,
+            (const BYTE*)legacy_config_marker_wide,
+            (DWORD)(sizeof(legacy_config_marker_wide) - sizeof(wchar_t)));
+    }
+    return config_match;
+}
+
+static hook_target_dll_state_t classify_target_dll(LPCWSTR source_dll, LPCWSTR target_dll) {
+    DWORD attributes = GetFileAttributesW(target_dll);
+    hook_file_match_t match;
+
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            return HOOK_TARGET_DLL_REPLACE;
+        }
+        return HOOK_TARGET_DLL_ERROR;
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return HOOK_TARGET_DLL_ERROR;
+    }
+
+    match = compare_files(source_dll, target_dll);
+    if (match == HOOK_FILE_MATCH_ERROR) {
+        return HOOK_TARGET_DLL_ERROR;
+    }
+    if (match == HOOK_FILE_MATCH_YES) {
+        return HOOK_TARGET_DLL_CURRENT;
+    }
+
+    match = target_dll_is_owned(target_dll);
+    if (match == HOOK_FILE_MATCH_ERROR) {
+        return HOOK_TARGET_DLL_ERROR;
+    }
+    if (match == HOOK_FILE_MATCH_YES) {
+        return HOOK_TARGET_DLL_REPLACE;
+    }
+
+    SetLastError(ERROR_ALREADY_EXISTS);
+    return HOOK_TARGET_DLL_ERROR;
+}
+
+static BOOL copy_file_atomically(LPCWSTR source, LPCWSTR target) {
+    wchar_t temporary[HOOK_PATH_MAX];
+    HANDLE file;
+    DWORD error;
+
+    if (swprintf_s(
+            temporary,
+            HOOK_PATH_MAX,
+            L"%ls.discord-proxy.%lu.%lu.tmp",
+            target,
+            GetCurrentProcessId(),
+            GetCurrentThreadId()) < 0) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!DeleteFileW(temporary)) {
+        error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            SetLastError(error);
+            return FALSE;
+        }
+    }
+    if (!CopyFileW(source, temporary, FALSE)) {
+        return FALSE;
+    }
+
+    file = CreateFileW(temporary, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        DeleteFileW(temporary);
+        SetLastError(error);
+        return FALSE;
+    }
+    if (!FlushFileBuffers(file)) {
+        error = GetLastError();
+        CloseHandle(file);
+        DeleteFileW(temporary);
+        SetLastError(error);
+        return FALSE;
+    }
+    CloseHandle(file);
+
+    if (!MoveFileExW(temporary, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        error = GetLastError();
+        DeleteFileW(temporary);
+        SetLastError(error);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL reconcile_child_app(LPCWSTR app_dir) {
+    wchar_t source_config[HOOK_PATH_MAX];
+    wchar_t source_owner[HOOK_PATH_MAX];
+    wchar_t target_dll[HOOK_PATH_MAX];
+    wchar_t target_config[HOOK_PATH_MAX];
+    wchar_t target_owner[HOOK_PATH_MAX];
+
+    hook_target_dll_state_t target_dll_state;
+
+    if (g_module_path[0] == L'\0' ||
+        !module_sibling_path(HOOK_CONFIG_NAME, source_config, HOOK_PATH_MAX) ||
+        !module_sibling_path(HOOK_OWNER_NAME, source_owner, HOOK_PATH_MAX) ||
+        !regular_file_exists(g_module_path) ||
+        !regular_file_exists(source_config) ||
+        !regular_file_exists(source_owner) ||
+        !combine_path(app_dir, L"version.dll", target_dll, HOOK_PATH_MAX) ||
+        !combine_path(app_dir, HOOK_CONFIG_NAME, target_config, HOOK_PATH_MAX) ||
+        !combine_path(app_dir, HOOK_OWNER_NAME, target_owner, HOOK_PATH_MAX)) {
+        return FALSE;
+    }
+
+    if (lstrcmpiW(app_dir, g_module_dir) == 0) {
+        return TRUE;
+    }
+
+    target_dll_state = classify_target_dll(g_module_path, target_dll);
+    if (target_dll_state == HOOK_TARGET_DLL_ERROR ||
+        (target_dll_state == HOOK_TARGET_DLL_REPLACE &&
+         !copy_file_atomically(g_module_path, target_dll)) ||
+        !copy_file_atomically(source_owner, target_owner)) {
+        return FALSE;
+    }
+    if (!copy_file_atomically(source_config, target_config)) {
+        return FALSE;
+    }
+
+    debug_log_format("propagated hook to %ls", app_dir);
+    return TRUE;
+}
+
+static void fail_created_process(LPPROCESS_INFORMATION process_information, DWORD error) {
+    if (process_information->hProcess != NULL) {
+        TerminateProcess(process_information->hProcess, error == 0 ? ERROR_GEN_FAILURE : error);
+        WaitForSingleObject(process_information->hProcess, 5000);
+    }
+    if (process_information->hThread != NULL) {
+        CloseHandle(process_information->hThread);
+    }
+    if (process_information->hProcess != NULL) {
+        CloseHandle(process_information->hProcess);
+    }
+    ZeroMemory(process_information, sizeof(*process_information));
+    SetLastError(error == 0 ? ERROR_GEN_FAILURE : error);
+}
+
+static BOOL WINAPI hook_create_process_w(
+    LPCWSTR application_name,
+    LPWSTR command_line,
+    LPSECURITY_ATTRIBUTES process_attributes,
+    LPSECURITY_ATTRIBUTES thread_attributes,
+    BOOL inherit_handles,
+    DWORD creation_flags,
+    LPVOID environment,
+    LPCWSTR current_directory,
+    LPSTARTUPINFOW startup_info,
+    LPPROCESS_INFORMATION process_information) {
+    wchar_t image_path[HOOK_PATH_MAX];
+    wchar_t app_dir[HOOK_PATH_MAX];
+    DWORD image_path_len = HOOK_PATH_MAX;
+    DWORD create_error;
+    DWORD failure_error;
+    int child_classification;
+    BOOL caller_requested_suspended = (creation_flags & CREATE_SUSPENDED) != 0;
+    BOOL created;
+
+    if (process_information == NULL) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    created = g_real_create_process_w(
+        application_name,
+        command_line,
+        process_attributes,
+        thread_attributes,
+        inherit_handles,
+        creation_flags | CREATE_SUSPENDED,
+        environment,
+        current_directory,
+        startup_info,
+        process_information);
+    if (!created) {
+        return FALSE;
+    }
+    create_error = GetLastError();
+
+    if (!QueryFullProcessImageNameW(process_information->hProcess, 0, image_path, &image_path_len)) {
+        failure_error = GetLastError();
+        hook_child_hint_t child_hint = (hook_child_hint_t)discord_proxy_hook_classify_child_hint(
+            application_name,
+            command_line);
+        if (child_hint != HOOK_CHILD_HINT_OTHER) {
+            debug_log_format(
+                "child image query failed error=%lu hint=%d; blocking possibly unmanaged Discord child",
+                failure_error,
+                (int)child_hint);
+            fail_created_process(process_information, failure_error);
+            return FALSE;
+        }
+        debug_log_format("child image query failed error=%lu; explicit helper allowed", failure_error);
+        if (!caller_requested_suspended && ResumeThread(process_information->hThread) == (DWORD)-1) {
+            failure_error = GetLastError();
+            fail_created_process(process_information, failure_error);
+            return FALSE;
+        }
+        SetLastError(create_error);
+        return TRUE;
+    }
+
+    child_classification = classify_managed_discord_child(image_path, app_dir, HOOK_PATH_MAX);
+    if (child_classification < 0) {
+        failure_error = GetLastError();
+        fail_created_process(process_information, failure_error);
+        return FALSE;
+    }
+    if (child_classification > 0) {
+        BOOL reconciled;
+        AcquireSRWLockExclusive(&g_reconcile_lock);
+        reconciled = reconcile_child_app(app_dir);
+        failure_error = reconciled ? ERROR_SUCCESS : GetLastError();
+        ReleaseSRWLockExclusive(&g_reconcile_lock);
+        if (!reconciled) {
+            debug_log_format("hook propagation failed path=%ls error=%lu", app_dir, failure_error);
+            fail_created_process(process_information, failure_error);
+            return FALSE;
+        }
+    }
+
+    if (!caller_requested_suspended && ResumeThread(process_information->hThread) == (DWORD)-1) {
+        failure_error = GetLastError();
+        fail_created_process(process_information, failure_error);
+        return FALSE;
+    }
+
+    SetLastError(create_error);
+    return TRUE;
+}
+
 static BOOL import_name_matches(HMODULE module, PIMAGE_THUNK_DATA original_thunk, LPCSTR target_name) {
     PIMAGE_IMPORT_BY_NAME import_name;
 
@@ -1450,38 +2344,44 @@ static BOOL import_name_matches(HMODULE module, PIMAGE_THUNK_DATA original_thunk
     return lstrcmpiA((LPCSTR)import_name->Name, target_name) == 0;
 }
 
-static BOOL patch_thunk(PIMAGE_THUNK_DATA thunk, FARPROC replacement) {
+static patch_result_t patch_thunk(PIMAGE_THUNK_DATA thunk, FARPROC replacement) {
     DWORD old_protect = 0;
+    DWORD ignored_protect = 0;
     FARPROC* slot = (FARPROC*)&thunk->u1.Function;
 
     if (*slot == replacement) {
-        return FALSE;
+        return PATCH_RESULT_ALREADY_PATCHED;
     }
 
-    if (VirtualProtect(slot, sizeof(FARPROC), PAGE_READWRITE, &old_protect)) {
-        *slot = replacement;
-        VirtualProtect(slot, sizeof(FARPROC), old_protect, &old_protect);
-        FlushInstructionCache(GetCurrentProcess(), slot, sizeof(FARPROC));
-        return TRUE;
+    if (!VirtualProtect(slot, sizeof(FARPROC), PAGE_READWRITE, &old_protect)) {
+        return PATCH_RESULT_FAILED;
     }
 
-    return FALSE;
+    *slot = replacement;
+    if (!VirtualProtect(slot, sizeof(FARPROC), old_protect, &ignored_protect) ||
+        !FlushInstructionCache(GetCurrentProcess(), slot, sizeof(FARPROC))) {
+        return PATCH_RESULT_FAILED;
+    }
+    return PATCH_RESULT_PATCHED;
 }
 
-static const import_patch_t* find_patch(HMODULE module, PIMAGE_THUNK_DATA original_thunk, PIMAGE_THUNK_DATA thunk) {
+static const import_patch_t* find_patch(HMODULE module, LPCSTR library, PIMAGE_THUNK_DATA original_thunk, PIMAGE_THUNK_DATA thunk) {
     static const import_patch_t patches[] = {
-        {"GetEnvironmentVariableW", (FARPROC)GetEnvironmentVariableW, (FARPROC)hook_get_environment_variable_w},
-        {"connect", (FARPROC)connect, (FARPROC)hook_connect},
-        {"WSAConnect", (FARPROC)WSAConnect, (FARPROC)hook_wsa_connect},
-        {"send", (FARPROC)send, (FARPROC)hook_send},
-        {"WSASend", (FARPROC)WSASend, (FARPROC)hook_wsa_send},
-        {"getaddrinfo", (FARPROC)getaddrinfo, (FARPROC)hook_getaddrinfo},
-        {"closesocket", (FARPROC)closesocket, (FARPROC)hook_closesocket},
+        {"kernel32.dll", "GetEnvironmentVariableW", (FARPROC)GetEnvironmentVariableW, (FARPROC)hook_get_environment_variable_w, PATCH_GET_ENVIRONMENT},
+        {"ws2_32.dll", "connect", (FARPROC)connect, (FARPROC)hook_connect, PATCH_CONNECT},
+        {"ws2_32.dll", "WSAConnect", (FARPROC)WSAConnect, (FARPROC)hook_wsa_connect, PATCH_WSA_CONNECT},
+        {"ws2_32.dll", "send", (FARPROC)send, (FARPROC)hook_send, PATCH_SEND},
+        {"ws2_32.dll", "WSASend", (FARPROC)WSASend, (FARPROC)hook_wsa_send, PATCH_WSA_SEND},
+        {"ws2_32.dll", "getaddrinfo", (FARPROC)getaddrinfo, (FARPROC)hook_getaddrinfo, PATCH_GETADDRINFO},
+        {"ws2_32.dll", "closesocket", (FARPROC)closesocket, (FARPROC)hook_closesocket, PATCH_CLOSESOCKET},
+        {"kernel32.dll", "CreateProcessW", (FARPROC)CreateProcessW, (FARPROC)hook_create_process_w, PATCH_CREATE_PROCESS},
     };
 
     for (int i = 0; i < (int)(sizeof(patches) / sizeof(patches[0])); i++) {
-        if (import_name_matches(module, original_thunk, patches[i].name) ||
-            (FARPROC)thunk->u1.Function == patches[i].original) {
+        if (library != NULL && lstrcmpiA(library, patches[i].library) == 0 &&
+            (import_name_matches(module, original_thunk, patches[i].name) ||
+            (FARPROC)thunk->u1.Function == patches[i].original ||
+            (FARPROC)thunk->u1.Function == patches[i].replacement)) {
             return &patches[i];
         }
     }
@@ -1489,29 +2389,31 @@ static const import_patch_t* find_patch(HMODULE module, PIMAGE_THUNK_DATA origin
     return NULL;
 }
 
-static void patch_module_imports(HMODULE module) {
+static patch_report_t patch_module_imports(HMODULE module) {
     BYTE* base = (BYTE*)module;
     PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)base;
     PIMAGE_NT_HEADERS nt;
     IMAGE_DATA_DIRECTORY imports_dir;
     PIMAGE_IMPORT_DESCRIPTOR imports;
+    patch_report_t report = {0};
 
     if (module == NULL || dos->e_magic != IMAGE_DOS_SIGNATURE) {
-        return;
+        return report;
     }
 
     nt = (PIMAGE_NT_HEADERS)(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) {
-        return;
+        return report;
     }
 
     imports_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (imports_dir.VirtualAddress == 0) {
-        return;
+        return report;
     }
 
     imports = (PIMAGE_IMPORT_DESCRIPTOR)(base + imports_dir.VirtualAddress);
     for (; imports->Name != 0; imports++) {
+        LPCSTR library = (LPCSTR)(base + imports->Name);
         PIMAGE_THUNK_DATA original_thunk;
         PIMAGE_THUNK_DATA thunk;
 
@@ -1525,10 +2427,18 @@ static void patch_module_imports(HMODULE module) {
         thunk = (PIMAGE_THUNK_DATA)(base + imports->FirstThunk);
 
         for (; thunk->u1.Function != 0; thunk++) {
-            const import_patch_t* patch = find_patch(module, original_thunk, thunk);
+            const import_patch_t* patch = find_patch(module, library, original_thunk, thunk);
             if (patch != NULL) {
-                if (patch_thunk(thunk, patch->replacement)) {
+                patch_result_t result;
+                report.seen |= patch->bit;
+                result = patch_thunk(thunk, patch->replacement);
+                if (result == PATCH_RESULT_PATCHED) {
                     debug_log_format("patched import %s", patch->name);
+                }
+                if (result == PATCH_RESULT_FAILED) {
+                    report.failed |= patch->bit;
+                } else {
+                    report.applied |= patch->bit;
                 }
             }
 
@@ -1537,14 +2447,17 @@ static void patch_module_imports(HMODULE module) {
             }
         }
     }
+    return report;
 }
 
-static void patch_process_imports(void) {
+static patch_report_t patch_process_imports(void) {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
     MODULEENTRY32W entry;
+    patch_report_t report = {0};
 
     if (snapshot == INVALID_HANDLE_VALUE) {
-        return;
+        debug_log_format("module snapshot failed error=%lu", GetLastError());
+        return report;
     }
 
     ZeroMemory(&entry, sizeof(entry));
@@ -1553,23 +2466,239 @@ static void patch_process_imports(void) {
     if (Module32FirstW(snapshot, &entry)) {
         do {
             if (module_is_updater_node(&entry)) {
-                patch_module_imports(entry.hModule);
+                patch_report_t module_report = patch_module_imports(entry.hModule);
+                report.module_found = TRUE;
+                report.seen |= module_report.seen;
+                report.applied |= module_report.applied;
+                report.failed |= module_report.failed;
             }
         } while (Module32NextW(snapshot, &entry));
     }
 
     CloseHandle(snapshot);
+    return report;
+}
+
+static BOOL patch_report_is_ready(const patch_report_t* report) {
+    return report != NULL && report->module_found && report->failed == 0 &&
+        (report->applied & PATCH_CONNECT_ANY) != 0 &&
+        (report->applied & PATCH_SEND_ANY) != 0 &&
+        (report->applied & PATCH_GETADDRINFO) != 0 &&
+        (report->applied & PATCH_CLOSESOCKET) != 0 &&
+        (report->applied & PATCH_CREATE_PROCESS) != 0;
+}
+
+static BOOL write_hook_status(LPCSTR state, const patch_report_t* report, DWORD error) {
+    wchar_t file_name[128];
+    wchar_t status_path[HOOK_PATH_MAX];
+    wchar_t temporary_path[HOOK_PATH_MAX];
+    char run_id[512];
+    char contents[1024];
+    HANDLE file = INVALID_HANDLE_VALUE;
+    DWORD failure_error = ERROR_SUCCESS;
+    DWORD written = 0;
+    int run_id_len;
+    int contents_len;
+
+    if (state == NULL || report == NULL ||
+        swprintf_s(file_name, 128, L"%ls%lu.status", HOOK_STATUS_PREFIX, GetCurrentProcessId()) < 0 ||
+        !module_sibling_path(file_name, status_path, HOOK_PATH_MAX)) {
+        return FALSE;
+    }
+    run_id_len = WideCharToMultiByte(
+        CP_UTF8,
+        WC_ERR_INVALID_CHARS,
+        g_run_id,
+        -1,
+        run_id,
+        (int)sizeof(run_id),
+        NULL,
+        NULL);
+    if (run_id_len <= 0) {
+        return FALSE;
+    }
+    contents_len = snprintf(
+        contents,
+        sizeof(contents),
+        "[Status]\r\nSchema=2\r\nRunId=%s\r\nRole=UpdaterHost\r\nState=%s\r\nSeen=0x%08lx\r\nApplied=0x%08lx\r\nFailed=0x%08lx\r\nError=%lu\r\n",
+        run_id,
+        state,
+        (unsigned long)report->seen,
+        (unsigned long)report->applied,
+        (unsigned long)report->failed,
+        (unsigned long)error);
+    if (contents_len <= 0 || contents_len >= (int)sizeof(contents)) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+
+    if (swprintf_s(
+            temporary_path,
+            HOOK_PATH_MAX,
+            L"%ls.%lu.%lu.tmp",
+            status_path,
+            GetCurrentProcessId(),
+            GetCurrentThreadId()) < 0) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+
+    file = CreateFileW(
+        temporary_path,
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        NULL,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return FALSE;
+    }
+
+    if (!WriteFile(file, contents, (DWORD)contents_len, &written, NULL)) {
+        failure_error = GetLastError();
+    } else if (written != (DWORD)contents_len) {
+        failure_error = ERROR_WRITE_FAULT;
+    } else if (!FlushFileBuffers(file)) {
+        failure_error = GetLastError();
+    }
+    CloseHandle(file);
+
+    if (failure_error == ERROR_SUCCESS &&
+        !MoveFileExW(
+            temporary_path,
+            status_path,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        failure_error = GetLastError();
+    }
+    if (failure_error != ERROR_SUCCESS) {
+        DeleteFileW(temporary_path);
+        SetLastError(failure_error);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static DWORD fail_hook_process(const patch_report_t* report, DWORD error, LPCSTR reason) {
+    if (error == ERROR_SUCCESS) {
+        error = ERROR_GEN_FAILURE;
+    }
+    debug_log_format("%s error=%lu; terminating process", reason, error);
+    write_hook_status("Failed", report, error);
+    if (!TerminateProcess(GetCurrentProcess(), error)) {
+        ExitProcess(error);
+    }
+    return error;
+}
+
+static DWORD deadline_sleep_interval(ULONGLONG deadline) {
+    ULONGLONG now = GetTickCount64();
+    ULONGLONG remaining;
+
+    if (now >= deadline) {
+        return 0;
+    }
+    remaining = deadline - now;
+    return remaining < HOOK_POLL_INTERVAL_MS ? (DWORD)remaining : HOOK_POLL_INTERVAL_MS;
 }
 
 static DWORD WINAPI patch_thread_proc(LPVOID parameter) {
+    HMODULE pinned_module = NULL;
+    patch_report_t empty_report = {0};
+    patch_report_t last_report = {0};
+    hook_startup_state_t startup_state;
+    ULONGLONG deadline;
+    DWORD ready_observations = 0;
+    DWORD error;
     (void)parameter;
 
-    for (int i = 0; i < 240; i++) {
-        patch_process_imports();
-        Sleep(250);
+    startup_state = (hook_startup_state_t)discord_proxy_hook_prepare_startup(
+        GetCommandLineW(),
+        &error);
+    if (startup_state == HOOK_STARTUP_BYPASS) {
+        return ERROR_SUCCESS;
+    }
+    if (startup_state == HOOK_STARTUP_INVALID) {
+        return fail_hook_process(&empty_report, error, "hook startup validation failed");
     }
 
-    return 0;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            (LPCWSTR)&g_module,
+            &pinned_module)) {
+        error = GetLastError();
+        return fail_hook_process(&empty_report, error, "hook module pin failed");
+    }
+    if (!initialize_install_paths()) {
+        error = GetLastError();
+        return fail_hook_process(&empty_report, error, "hook install root validation failed");
+    }
+    if (!write_hook_status("Starting", &empty_report, ERROR_SUCCESS)) {
+        error = GetLastError();
+        if (error == ERROR_SUCCESS) {
+            error = ERROR_WRITE_FAULT;
+        }
+        return fail_hook_process(&empty_report, error, "Starting hook status commit failed");
+    }
+    debug_log_format("hook runtime initialized marker=%s", g_binary_owner_marker);
+    deadline = GetTickCount64() + HOOK_STARTUP_TIMEOUT_MS;
+
+    InitializeCriticalSection(&g_socket_lock);
+    g_socket_lock_ready = TRUE;
+    for (int i = 0; i < SOCKET_TRACK_MAX; i++) {
+        g_socket_items[i].socket = INVALID_SOCKET;
+    }
+
+    for (;;) {
+        patch_report_t report = patch_process_imports();
+        last_report = report;
+        if (report.module_found) {
+            if (report.failed != 0) {
+                debug_log_format(
+                    "required patch set incomplete seen=0x%08lx applied=0x%08lx failed=0x%08lx",
+                    (unsigned long)report.seen,
+                    (unsigned long)report.applied,
+                    (unsigned long)report.failed);
+                return fail_hook_process(&report, ERROR_WRITE_FAULT, "required hook patch failed");
+            }
+
+            if (patch_report_is_ready(&report)) {
+                ready_observations++;
+            } else {
+                ready_observations = 0;
+            }
+
+            if (ready_observations >= 2) {
+                for (;;) {
+                    DWORD sleep_interval;
+
+                    if (write_hook_status("Ready", &report, ERROR_SUCCESS)) {
+                        return ERROR_SUCCESS;
+                    }
+                    error = GetLastError();
+                    if (error == ERROR_SUCCESS) {
+                        error = ERROR_WRITE_FAULT;
+                    }
+                    sleep_interval = deadline_sleep_interval(deadline);
+                    if (sleep_interval == 0) {
+                        return fail_hook_process(&report, error, "Ready hook status commit timed out");
+                    }
+                    Sleep(sleep_interval);
+                }
+            }
+        } else {
+            ready_observations = 0;
+        }
+
+        {
+            DWORD sleep_interval = deadline_sleep_interval(deadline);
+            if (sleep_interval == 0) {
+                error = last_report.module_found ? ERROR_PROC_NOT_FOUND : ERROR_TIMEOUT;
+                return fail_hook_process(&last_report, error, "required hook readiness timed out");
+            }
+            Sleep(sleep_interval);
+        }
+    }
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
@@ -1578,24 +2707,13 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         HANDLE thread;
 
+        g_module = instance;
         DisableThreadLibraryCalls(instance);
-        InitializeCriticalSection(&g_socket_lock);
-        g_socket_lock_ready = TRUE;
-        for (int i = 0; i < SOCKET_TRACK_MAX; i++) {
-            g_socket_items[i].socket = INVALID_SOCKET;
+        thread = CreateThread(NULL, 0, patch_thread_proc, NULL, 0, NULL);
+        if (thread == NULL) {
+            return FALSE;
         }
-
-        if (init_proxy_config()) {
-            thread = CreateThread(NULL, 0, patch_thread_proc, NULL, 0, NULL);
-            if (thread != NULL) {
-                CloseHandle(thread);
-            }
-        }
-    } else if (reason == DLL_PROCESS_DETACH) {
-        if (g_socket_lock_ready) {
-            DeleteCriticalSection(&g_socket_lock);
-            g_socket_lock_ready = FALSE;
-        }
+        CloseHandle(thread);
     }
 
     return TRUE;

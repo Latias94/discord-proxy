@@ -1,6 +1,6 @@
 [package]
 name = "discord-proxy"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
 description = "Windows-first Discord process-local proxy launcher"
@@ -10,12 +10,17 @@ homepage = "https://github.com/Latias94/discord-proxy"
 readme = "README.md"
 exclude = [".github/**", "dist-workspace.toml", "repo-ref/**"]
 
+[lib]
+name = "discord_proxy_hook"
+crate-type = ["cdylib"]
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
 tracing = "0.1"
@@ -25,9 +30,18 @@ url = "2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+cc = "1"
 
 # The profile that 'dist' will build with
 [profile.dist]
@@ -35,5 +49,5 @@ inherits = "release"
 lto = "thin"
 
 [workspace]
-members = [".", "crates/discord-proxy-hook"]
+members = ["."]
 resolver = "3"
