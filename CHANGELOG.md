@@ -6,6 +6,39 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-07-12
+
+### Added
+
+- Added an updater-host `Starting`/`Ready` protocol with required patch-mask validation and bounded rollback.
+- Added release checks for the hook DLL export table, architecture, dependencies, ZIP contents, and PowerShell installer.
+
+### Changed
+
+- Reconciled hook state transactionally across every launchable Discord `app-*` directory or portable root, with SHA-256 sidecars and a stable binary ownership marker.
+- Made `--no-hook` remove hook state owned by this project instead of only skipping the next installation.
+- Moved hook configuration, logs, and per-run status files next to the loaded DLL and removed command-line auto-activation.
+- Propagated hook state through suspended `CreateProcessW` launches before the child primary thread resumes.
+- Unified the executable and product-specific `discord_proxy_hook.dll` in one Cargo package and install location.
+
+### Fixed
+
+- Replaced hanging `tasklist` and `taskkill` process management with bounded Win32 process APIs.
+- Made renderer, GPU, utility, and crashpad Discord processes bypass config-dependent hook startup, preventing sandbox access-denied exits and updater watchdog termination.
+- Prevented partial multi-directory hook activation by rolling every preflighted target back to Disabled and aggregating cleanup failures.
+- Prevented C-side update propagation from deleting an unrelated `proxy.ini`, while retaining explicit legacy cleanup retries.
+- Prevented development launches from silently reusing a stale DLL after hook source changes.
+- Preserved explicit Cargo target and target-directory layouts while refreshing development hook DLLs, with bounded process-tree cleanup.
+- Scoped process detection and termination to the selected Discord installation instead of every process sharing the executable name.
+- Rejected custom hook sources without the stable product marker before writing owner or configuration sidecars.
+- Upgraded clearly owned current or legacy hook DLLs during suspended child propagation while preserving foreign DLLs and file errors.
+- Removed owned hook state from partial `app-*` update directories that do not yet contain a Discord executable.
+- Included `discord_proxy_hook.dll` in cargo-dist ZIPs and PowerShell installer payloads.
+- Required tag release builds to pass formatting, lint, tests, and hook DLL contract verification before publishing.
+- Supported portable Discord roots and conservatively blocked ambiguous Discord child launches when image lookup fails.
+- Blocked proxied connections when proxy resolution fails instead of falling back to the real destination.
+- Moved complex hook initialization out of `DllMain` and pinned the worker-owned DLL for the process lifetime.
+
 ## [0.2.0] - 2026-06-05
 
 ### Added
@@ -45,6 +78,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 - Added usage, configuration, release scope, limitations, and reference implementation notes.
 
-[Unreleased]: https://github.com/Latias94/discord-proxy/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Latias94/discord-proxy/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Latias94/discord-proxy/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Latias94/discord-proxy/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Latias94/discord-proxy/releases/tag/v0.1.0

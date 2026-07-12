@@ -127,6 +127,28 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
+      - name: "Install Rust toolchain"
+        uses: "dtolnay/rust-toolchain@stable"
+        with:
+          "components": "rustfmt, clippy"
+      - name: "Install cargo-nextest"
+        uses: "taiki-e/install-action@nextest"
+      - name: "Verify formatting"
+        run: "cargo fmt --all -- --check"
+      - name: "Check all targets"
+        run: "cargo check --workspace --all-targets --locked"
+      - name: "Lint all targets"
+        run: "cargo clippy --workspace --all-targets --locked -- -D warnings"
+      - name: "Run tests"
+        run: "cargo nextest run --workspace --locked"
+      - name: "Build release executable and hook DLL"
+        run: "cargo build --release --bin discord-proxy --lib --locked"
+      - name: "Verify hook DLL contract"
+        run: "./scripts/verify-hook-dll.ps1 target/release/discord_proxy_hook.dll"
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: ${{ join(matrix.targets, '-') }}
+          cache-provider: ${{ matrix.cache_provider }}
       - name: Install dist
         run: ${{ matrix.install_dist.run }}
       # Get the dist-manifest

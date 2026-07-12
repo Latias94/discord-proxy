@@ -33,13 +33,36 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Format
-        run: cargo fmt --check
+        run: cargo fmt --all -- --check
 
       - name: Check
-        run: cargo check --locked
+        run: cargo check --workspace --all-targets --locked
 
       - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo nextest run --locked
+        run: cargo nextest run --workspace --locked
+
+      - name: Build release executable and hook DLL
+        run: cargo build --release --bin discord-proxy --lib --locked
+
+      - name: Verify hook DLL contract
+        run: ./scripts/verify-hook-dll.ps1 target/release/discord_proxy_hook.dll
+
+      - name: Install cargo-dist
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-dist@0.31.0
+
+      - name: Verify cargo-dist configuration
+        run: dist generate --check
+
+      - name: Verify cargo-dist artifact plan
+        run: ./scripts/verify-dist-plan.ps1 dist
+
+      - name: Build cargo-dist artifacts
+        run: dist build --artifacts=all
+
+      - name: Smoke test release archive and installer
+        run: ./scripts/smoke-test-installer.ps1 target/distrib
